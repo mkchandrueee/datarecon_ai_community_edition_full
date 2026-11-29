@@ -132,6 +132,41 @@ function Get-ShellInfo($file) {
     return $info
 }
 
+# Google Takeout keeps the real date and GPS in a .json file next to each photo, e.g.
+# "IMG_1234.jpg.json" or "IMG_1234.jpg.supplemental-metadata.json" (long names get cut short).
+$jsonIndex = @{}
+function Get-TakeoutInfo($file) {
+    $info = @{ Date = $null; Lat = $null; Lon = $null }
+    $dir = $file.DirectoryName
+    if (-not $jsonIndex.ContainsKey($dir)) {
+        $jsonIndex[$dir] = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)
+    }
+    $jsons = $jsonIndex[$dir]
+    if ($jsons.Count -eq 0) { return $info }
+
+    $name = $file.Name
+    $origName = $name -replace '-(edited|bearbeitet|modifié)(?=\.[^.]+$)', ''   # edited copies share the original's json
+    $match = $null
+    foreach ($j in $jsons) {
+        $stem = $j.Name.Substring(0, $j.Name.Length - 5)   # drop ".json"
+        foreach ($n in @($name, $origName)) {
+            if ($stem.StartsWith($n, [StringComparison]::OrdinalIgnoreCase) -or
+                ($stem.Length -ge 30 -and $n.StartsWith($stem, [StringComparison]::OrdinalIgnoreCase))) { $match = $j; break }
+        }
+        if ($match) { break }
+    }
+    if (-not $match) { return $info }
+    try {
+        $m = Get-Content -LiteralPath $match.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        $ts = $m.photoTakenTime.timestamp
+        if ($ts) { $info.Date = ([DateTimeOffset]::FromUnixTimeSeconds([int64]$ts)).LocalDateTime }
+        foreach ($g in $m.geoData, $m.geoDataExif) {
+            if ($g -and ([double]$g.latitude -ne 0 -or [double]$g.longitude -ne 0)) { $info.Lat = [double]$g.latitude; $info.Lon = [double]$g.longitude; break }
+        }
+    } catch { }
+    return $info
+}
+
 function Get-NameDate($name) {
     if ($name -match '(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)') {
         try { return Get-Date -Year ([int]$matches[1]) -Month ([int]$matches[2]) -Day ([int]$matches[3]) -Hour 12 -Minute 0 -Second 0 } catch { }
@@ -187,7 +222,7 @@ if ($ByPlace) { Write-Host "Looking up place names. The first run can take a whi
 $log = New-Object System.Collections.Generic.List[object]
 $planned = @{}
 $i = 0
-$counts = @{ 'Camera data' = 0; 'File name' = 0; 'Windows' = 0; 'Date modified' = 0 }
+$counts = @{ 'Camera data' = 0; 'Google Takeout' = 0; 'File name' = 0; 'Windows' = 0; 'Date modified' = 0 }
 $withPlace = 0
 
 foreach ($f in $files) {
@@ -202,6 +237,11 @@ foreach ($f in $files) {
 
     $date = $null; $how = $null
     if (Test-Date $info.Date) { $date = $info.Date; $how = 'Camera data' }
+    if (-not $date -or ($ByPlace -and $info.Lat -eq $null)) {
+        $t = Get-TakeoutInfo $f
+        if (-not $date -and (Test-Date $t.Date)) { $date = $t.Date; $how = 'Google Takeout' }
+        if ($info.Lat -eq $null -and $t.Lat -ne $null) { $info.Lat = $t.Lat; $info.Lon = $t.Lon }
+    }
     if (-not $date) { $d = Get-NameDate $f.Name; if (Test-Date $d) { $date = $d; $how = 'File name' } }
 
     # Ask Windows for anything still missing (date, model or GPS).
@@ -254,6 +294,7 @@ $log | Export-Csv -LiteralPath $logPath -NoTypeInformation -Encoding UTF8
 
 Write-Host ''
 Write-Host ("Dates from camera data: {0}" -f $counts['Camera data'])
+Write-Host ("Dates from Google Takeout info: {0}" -f $counts['Google Takeout'])
 Write-Host ("Dates from file name:   {0}" -f $counts['File name'])
 Write-Host ("Dates from Windows:     {0}" -f $counts['Windows'])
 Write-Host ("Only 'date modified' (go to _Check_dates): {0}" -f $counts['Date modified'])
